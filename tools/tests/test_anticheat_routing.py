@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -223,6 +224,131 @@ class AntiCheatRoutingTest(unittest.TestCase):
         wrapper = COMPAT["extra_wrapper_sh"]("proton")
         self.assertIn('DD_AC_TOOL=$(basename "$(cd "$here" && pwd -P)") dd_anticheat "$@"', wrapper)
         self.assertNotIn("DD_AC_TOOL=", COMPAT["LAUNCHER_SH"])
+
+    def launch_shortcut(self, target, install_path="", store_hooks=False, extra=None):
+        """A non-Steam shortcut launch: Steam passes an empty (or useless) STEAM_COMPAT_INSTALL_PATH."""
+        hooks = ""
+        if store_hooks:
+            hooks = ("dd_store_launch() { printf 'store %s|%s\\n' \"$DD_STORE_PROTON\" \"$*\" >> \"$DD_RECORD.order\"; }\n"
+                     "dd_run() { printf 'run %s\\n' \"${DD_STORE_ARGS[*]}\" >> \"$DD_RECORD.order\"; exec \"$@\"; }\n")
+        script = SETUP.replace("/usr/local/bin/droiddeck-fex", str(self.fex)).replace(
+            "/usr/local/share/fex-emu/.droiddeck-patches", str(self.patches)).replace(
+            "/root/.dd-proton-extra", str(self.root / ".dd-proton-extra")) + hooks + (
+            "dd_game_cpus() { :; }\n"
+            "verb=$1; shift\n"
+            "dd_anticheat \"$@\"\n"
+            "echo stayed\n")
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "DD_RECORD": str(self.record), "DD_PATCHES": str(self.patches),
+               "STEAM_COMPAT_INSTALL_PATH": install_path, "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(self.steam),
+               "DD_STORE_PROTON": "/arm64/proton"}
+        env.update(extra or {})
+        result = subprocess.run(["bash", "-c", script, "launcher", "waitforexitandrun", str(target)],
+                                env=env, capture_output=True, text=True, timeout=30)
+        routed = json.loads(self.record.read_text()) if self.record.exists() else None
+        return result, routed
+
+    def store_game(self):
+        """An Epic game the app installed outside the Steam libraries, launched through its non-Steam shortcut."""
+        game = self.root / "Games" / "Stores" / "Epic" / "Some Game"
+        (game / "Binaries" / "Win64" / "EasyAntiCheat").mkdir(parents=True)
+        (game / "Binaries" / "Win64" / "EasyAntiCheat" / "Settings.json").write_text("{}")
+        (game / ".droiddeck-store.json").write_text(json.dumps({"store": "epic", "id": "Sugar"}))
+        (game / ".droiddeck-launch.bat").write_text("")
+        return game
+
+    def test_a_store_shortcut_without_an_install_path_routes_from_its_store_folder(self):
+        game = self.store_game()
+        tool = self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        runtime = self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        for install_path in ("", "/nonexistent/install/path"):
+            with self.subTest(install_path=install_path):
+                self.record.unlink(missing_ok=True)
+                result, routed = self.launch_shortcut(game / ".droiddeck-launch.bat", install_path=install_path)
+                self.assertEqual(routed["argv"][1], str(tool / "proton"))
+                self.assertEqual(routed["eac"], str(runtime))
+                self.assertIn("anti-cheat files in Binaries/Win64/EasyAntiCheat/Settings.json; running", result.stderr)
+
+    def test_a_store_game_launched_by_its_exe_finds_the_store_folder_above_it(self):
+        game = self.store_game()
+        tool = self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        _, routed = self.launch_shortcut(game / "Binaries" / "Win64" / "Game.exe")
+        self.assertEqual(routed["argv"][1], str(tool / "proton"))
+
+    def test_other_shortcuts_without_an_install_path_stay_silent(self):
+        loose = self.root / "Downloads" / "Some Tool"
+        (loose / "EasyAntiCheat").mkdir(parents=True)
+        (loose / "EasyAntiCheat" / "Settings.json").write_text("{}")
+        self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        for target in (loose / "tool.exe", "steam://rungameid/1", "relative/game.exe"):
+            with self.subTest(target=target):
+                result, routed = self.launch_shortcut(target)
+                self.assertIsNone(routed)
+                self.assertIn("stayed", result.stdout)
+                self.assertEqual(result.stderr, "")
+                self.assertFalse((self.root / "record.json.update").exists())
+
+    def test_a_routed_launch_runs_the_store_step_with_the_arm64_proton_first(self):
+        game = self.store_game()
+        tool = self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        target = game / ".droiddeck-launch.bat"
+        result, routed = self.launch_shortcut(target, store_hooks=True)
+        order = (self.root / "record.json.order").read_text().splitlines()
+        self.assertEqual(order, ["store /arm64/proton|%s" % target, "run %s" % target])
+        self.assertEqual(routed["argv"], ["proton", str(tool / "proton"), "waitforexitandrun", str(target)])
+        self.assertNotIn("stayed", result.stdout)
+
+    def rootfs_view(self, guest):
+        """Without proot the same folder also has a real place, $DDNATV_ROOT followed by its guest path."""
+        rootfs = self.root / "rootfs"
+        real = Path(str(rootfs) + str(guest))
+        shutil.copytree(guest, real)
+        return rootfs, real
+
+    def test_without_proot_a_routed_store_game_starts_from_its_real_place(self):
+        game = self.store_game()
+        tool = self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        rootfs, real = self.rootfs_view(game)
+        target = game / ".droiddeck-launch.bat"
+        _, routed = self.launch_shortcut(target, store_hooks=True, extra={"DDNATV_ROOT": str(rootfs)})
+        real_target = str(real / ".droiddeck-launch.bat")
+        self.assertEqual(routed["argv"], ["proton", str(tool / "proton"), "waitforexitandrun", real_target])
+        order = (self.root / "record.json.order").read_text().splitlines()
+        self.assertEqual(order, ["store /arm64/proton|%s" % real_target, "run %s" % real_target])
+
+    def test_real_place_rewrite_keeps_other_arguments_and_proot_launches(self):
+        game = self.store_game()
+        self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        rootfs, real = self.rootfs_view(game)
+        target = game / ".droiddeck-launch.bat"
+        for name, extra, expected in (
+                ("proot", {}, str(target)),
+                ("root is /", {"DDNATV_ROOT": "/"}, str(target)),
+                ("already real", {"DDNATV_ROOT": str(rootfs)}, str(real / ".droiddeck-launch.bat"))):
+            with self.subTest(name):
+                self.record.unlink(missing_ok=True)
+                launched = real / ".droiddeck-launch.bat" if name == "already real" else target
+                _, routed = self.launch_shortcut(launched, extra=extra)
+                self.assertEqual(routed["argv"][3], expected)
+
+    def test_without_proot_a_steam_library_game_keeps_its_paths(self):
+        self.file("EasyAntiCheat/Settings.json")
+        tool = self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        rootfs, _ = self.rootfs_view(self.game)
+        _, routed = self.launch(extra={"DDNATV_ROOT": str(rootfs)})
+        self.assertEqual(routed["argv"], ["proton", str(tool / "proton"), "waitforexitandrun", str(self.game / "game.exe")])
+
+    def test_launchers_name_the_arm64_proton_for_the_store_step_before_routing(self):
+        launcher = COMPAT["LAUNCHER_SH"]
+        self.assertLess(launcher.index('DD_STORE_PROTON="$depot/proton"'), launcher.index('dd_anticheat "$@"'))
+        wrapper = COMPAT["extra_wrapper_sh"]("proton")
+        self.assertLess(wrapper.index('DD_STORE_PROTON="$here/proton"'), wrapper.index('dd_anticheat "$@"'))
+        self.assertEqual(launcher.count("dd_store_launch \"$@\"\n  DD_STORE_ARGS"), 1)
 
     def test_other_verbs_are_left_alone(self):
         self.file("EasyAntiCheat/Settings.json")

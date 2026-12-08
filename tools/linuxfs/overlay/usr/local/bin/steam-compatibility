@@ -335,11 +335,49 @@ dd_x86_64_proton() {
   [ -d "$1/files/lib/wine/x86_64-unix" ] && [ ! -d "$1/files/bin-arm64" ]
 }
 
+# Steam leaves STEAM_COMPAT_INSTALL_PATH empty for non-Steam shortcuts. A game the app installed from a
+# store keeps .droiddeck-store.json at its root, so the launch target's folders are searched for it.
+dd_anticheat_store_game() {
+  local arg dir depth
+  for arg in "$@"; do
+    case ${arg,,} in /*.exe | /*.bat) ;; *) continue ;; esac
+    dir=${arg%/*}
+    for depth in 1 2 3 4 5 6 7 8; do
+      [ -n "$dir" ] || break
+      if [ -f "$dir/.droiddeck-store.json" ]; then
+        printf '%s' "$dir"
+        return 0
+      fi
+      dir=${dir%/*}
+    done
+  done
+  return 1
+}
+
+# Without proot, getcwd() and /proc/self/maps name a rootfs folder by its real place. Easy Anti-Cheat
+# rejects a game started from the guest form of the same folder ("Could not locate game executable
+# entry in the catalogue"). Steam library games reach Wine through the s: drive, which already resolves
+# to the real place; a store game's launch bat names the game through its own path on Z:.
+dd_anticheat_real_paths() {
+  local arg root=${DDNATV_ROOT:-}
+  DD_AC_ARGS=()
+  for arg in "$@"; do
+    case $root in "" | /) DD_AC_ARGS+=("$arg"); continue ;; esac
+    case $arg in
+      "$root" | "$root"/*) ;;
+      /*) [ -e "$root$arg" ] && arg=$root$arg ;;
+    esac
+    DD_AC_ARGS+=("$arg")
+  done
+}
+
 dd_anticheat() {
   case ${verb:-} in waitforexitandrun | run) ;; *) return 0 ;; esac
   case ${DROIDDECK_ANTICHEAT:-auto} in off | 0 | false) return 0 ;; esac
   local game=${STEAM_COMPAT_INSTALL_PATH:-} found markers eac battleye tool runtime=
-  [ -d "$game" ] || return 0
+  if [ ! -d "$game" ]; then
+    game=$(dd_anticheat_store_game "$@") || return 0
+  fi
   markers=$(find "$game" -maxdepth 5 \\( -ipath '*/easyanticheat/settings.json' -o -iname 'easyanticheat_x64.so' \\
     -o -iname 'beclient_x64.so' -o -iname 'beservice_x64.exe' \\) -print 2>/dev/null)
   eac=$(printf '%s\\n' "$markers" | grep -i easyanticheat | head -n 1)
@@ -382,6 +420,17 @@ dd_anticheat() {
   dd_game_cpus
   declare -F dd_components >/dev/null && dd_components "$tool"
   echo "droiddeck-proton: anti-cheat files in ${found#$game/}; running ${tool##*/} under FEX" >&2
+  if dd_anticheat_store_game "$@" >/dev/null; then
+    dd_anticheat_real_paths "$@"
+    set -- "${DD_AC_ARGS[@]}"
+  fi
+  # Store games need their launch step (an Epic exchange code, cloud saves, EA links) and the exit
+  # callback on this path too. DD_STORE_PROTON stays the ARM64 Proton, which the helper runs directly.
+  if declare -F dd_store_launch >/dev/null && declare -F dd_run >/dev/null; then
+    dd_store_launch "$@"
+    DD_STORE_ARGS=("$@")
+    dd_run ${DD_TASKSET:-} /usr/local/bin/droiddeck-fex proton "$tool/proton" "$verb" "$@"
+  fi
   exec ${DD_TASKSET:-} /usr/local/bin/droiddeck-fex proton "$tool/proton" "$verb" "$@"
 }
 """
@@ -529,6 +578,7 @@ for name in %s; do
  [ -n "$depot" ] && break
 done
 if [ -n "$depot" ]; then
+  DD_STORE_PROTON="$depot/proton"; export DD_STORE_PROTON
   dd_anticheat "$@"
   dd_components "$depot"
   dd_directaudio "$depot" "$@"
@@ -536,7 +586,6 @@ if [ -n "$depot" ]; then
   dd_idtech3 "$@"
   dd_vacdiag "$@"
   dd_libpath
-  DD_STORE_PROTON="$depot/proton"; export DD_STORE_PROTON
   dd_store_launch "$@"
   DD_STORE_ARGS=("$@")
   dd_run ${DD_TASKSET:-} /usr/local/bin/droiddeck-game-env "$depot/proton" "$verb" "$@" "${DD_EXTRA_ARGS[@]}"
@@ -589,6 +638,7 @@ if dd_x86_64_proton "$here"; then
   dd_game_cpus
   exec ${DD_TASKSET:-} /usr/local/bin/droiddeck-fex proton "$here/%s" "$verb" "$@"
 fi
+DD_STORE_PROTON="$here/%s"; export DD_STORE_PROTON
 DD_AC_TOOL=$(basename "$(cd "$here" && pwd -P)") dd_anticheat "$@"
 dd_components "$here"
 dd_directaudio "$here" "$@"
@@ -596,7 +646,6 @@ dd_game_cpus
 dd_idtech3 "$@"
 dd_vacdiag "$@"
 dd_libpath
-DD_STORE_PROTON="$here/%s"; export DD_STORE_PROTON
 dd_store_launch "$@"
 DD_STORE_ARGS=("$@")
 dd_run ${DD_TASKSET:-} /usr/local/bin/droiddeck-game-env "$DD_STORE_PROTON" "$verb" "$@" "${DD_EXTRA_ARGS[@]}"
