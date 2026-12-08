@@ -354,29 +354,24 @@ dd_anticheat_store_game() {
   return 1
 }
 
-# Without proot, getcwd() and /proc/self/maps name a rootfs folder by its real place. Easy Anti-Cheat
-# rejects a game started from the guest form of the same folder ("Could not locate game executable
-# entry in the catalogue"). Steam library games reach Wine through the s: drive, which already resolves
-# to the real place; a store game's launch bat names the game through its own path on Z:.
-dd_anticheat_real_paths() {
-  local arg root=${DDNATV_ROOT:-}
-  DD_AC_ARGS=()
-  for arg in "$@"; do
-    case $root in "" | /) DD_AC_ARGS+=("$arg"); continue ;; esac
-    case $arg in
-      "$root" | "$root"/*) ;;
-      /*) [ -e "$root$arg" ] && arg=$root$arg ;;
-    esac
-    DD_AC_ARGS+=("$arg")
-  done
+# Easy Anti-Cheat cannot find a game on Z: in its catalogue without proot, because Wine names the rootfs
+# itself as /. Proton maps s: to the first STEAM_COMPAT_LIBRARY_PATHS entry inside the install path,
+# which Steam leaves empty for shortcuts; the real place keeps s: in the form Steam library games get.
+dd_anticheat_game_drive() {
+  local game=$1 root=${DDNATV_ROOT:-}
+  case $root in "" | /) ;; *) [ -d "$root$game" ] && game=$root$game ;; esac
+  export STEAM_COMPAT_INSTALL_PATH=$game
+  export STEAM_COMPAT_LIBRARY_PATHS=${game%/*}${STEAM_COMPAT_LIBRARY_PATHS:+:$STEAM_COMPAT_LIBRARY_PATHS}
+  echo "droiddeck-proton: store game gets Proton's game drive at ${game%/*}" >&2
 }
 
 dd_anticheat() {
   case ${verb:-} in waitforexitandrun | run) ;; *) return 0 ;; esac
   case ${DROIDDECK_ANTICHEAT:-auto} in off | 0 | false) return 0 ;; esac
-  local game=${STEAM_COMPAT_INSTALL_PATH:-} found markers eac battleye tool runtime=
+  local game=${STEAM_COMPAT_INSTALL_PATH:-} found markers eac battleye tool runtime= store=
   if [ ! -d "$game" ]; then
     game=$(dd_anticheat_store_game "$@") || return 0
+    store=1
   fi
   markers=$(find "$game" -maxdepth 5 \\( -ipath '*/easyanticheat/settings.json' -o -iname 'easyanticheat_x64.so' \\
     -o -iname 'beclient_x64.so' -o -iname 'beservice_x64.exe' \\) -print 2>/dev/null)
@@ -420,22 +415,15 @@ dd_anticheat() {
   dd_game_cpus
   declare -F dd_components >/dev/null && dd_components "$tool"
   echo "droiddeck-proton: anti-cheat files in ${found#$game/}; running ${tool##*/} under FEX" >&2
-  if dd_anticheat_store_game "$@" >/dev/null; then
-    dd_anticheat_real_paths "$@"
-    if [ "${DD_AC_ARGS[*]}" = "$*" ]; then
-      echo "droiddeck-proton: store game keeps its paths (rootfs ${DDNATV_ROOT:-not set})" >&2
-    else
-      echo "droiddeck-proton: store game starts from its rootfs place under ${DDNATV_ROOT}" >&2
-    fi
-    set -- "${DD_AC_ARGS[@]}"
-  fi
   # Store games need their launch step (an Epic exchange code, cloud saves, EA links) and the exit
   # callback on this path too. DD_STORE_PROTON stays the ARM64 Proton, which the helper runs directly.
   if declare -F dd_store_launch >/dev/null && declare -F dd_run >/dev/null; then
     dd_store_launch "$@"
     DD_STORE_ARGS=("$@")
+    [ -z "$store" ] || dd_anticheat_game_drive "$game"
     dd_run ${DD_TASKSET:-} /usr/local/bin/droiddeck-fex proton "$tool/proton" "$verb" "$@"
   fi
+  [ -z "$store" ] || dd_anticheat_game_drive "$game"
   exec ${DD_TASKSET:-} /usr/local/bin/droiddeck-fex proton "$tool/proton" "$verb" "$@"
 }
 """
