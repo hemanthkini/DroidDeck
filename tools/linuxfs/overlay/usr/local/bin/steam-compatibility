@@ -422,6 +422,11 @@ dd_anticheat() {
   echo "droiddeck-proton: anti-cheat files in ${found#$game/}; running ${tool##*/} under FEX" >&2
   if dd_anticheat_store_game "$@" >/dev/null; then
     dd_anticheat_real_paths "$@"
+    if [ "${DD_AC_ARGS[*]}" = "$*" ]; then
+      echo "droiddeck-proton: store game keeps its paths (rootfs ${DDNATV_ROOT:-not set})" >&2
+    else
+      echo "droiddeck-proton: store game starts from its rootfs place under ${DDNATV_ROOT}" >&2
+    fi
     set -- "${DD_AC_ARGS[@]}"
   fi
   # Store games need their launch step (an Epic exchange code, cloud saves, EA links) and the exit

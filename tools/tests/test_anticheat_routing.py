@@ -313,7 +313,8 @@ class AntiCheatRoutingTest(unittest.TestCase):
         self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
         rootfs, real = self.rootfs_view(game)
         target = game / ".droiddeck-launch.bat"
-        _, routed = self.launch_shortcut(target, store_hooks=True, extra={"DDNATV_ROOT": str(rootfs)})
+        result, routed = self.launch_shortcut(target, store_hooks=True, extra={"DDNATV_ROOT": str(rootfs)})
+        self.assertIn("store game starts from its rootfs place under %s" % rootfs, result.stderr)
         real_target = str(real / ".droiddeck-launch.bat")
         self.assertEqual(routed["argv"], ["proton", str(tool / "proton"), "waitforexitandrun", real_target])
         order = (self.root / "record.json.order").read_text().splitlines()
@@ -332,8 +333,9 @@ class AntiCheatRoutingTest(unittest.TestCase):
             with self.subTest(name):
                 self.record.unlink(missing_ok=True)
                 launched = real / ".droiddeck-launch.bat" if name == "already real" else target
-                _, routed = self.launch_shortcut(launched, extra=extra)
+                result, routed = self.launch_shortcut(launched, extra=extra)
                 self.assertEqual(routed["argv"][3], expected)
+                self.assertIn("store game keeps its paths (rootfs %s)" % extra.get("DDNATV_ROOT", "not set"), result.stderr)
 
     def test_without_proot_a_steam_library_game_keeps_its_paths(self):
         self.file("EasyAntiCheat/Settings.json")
